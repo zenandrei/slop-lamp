@@ -34,9 +34,7 @@ Like the lamp shops use on banknotes, it reveals marks you can't normally see. A
 
 ## Install
 
-Chrome Web Store: in review.
-
-From source, with Node 20.11 or later:
+Not in the Chrome Web Store yet. From source, with Node 20.11 or later:
 
 ```bash
 git clone https://github.com/zenandrei/slop-lamp.git

@@ -295,7 +295,7 @@ function main() {
     if (!__DEV__) return;
     const name = it.url.startsWith('data:') ? 'data: URL' : it.url.split(/[?#]/)[0].split('/').pop().slice(-48);
     const log = JSON.parse(host.getAttribute('data-log') || '[]');
-    log.push({ at: Math.round(performance.now()), phase, name, verdict: res?.verdict?.title || res?.error, total: Math.round(total), waited: res?.queuedMs, checked: res?.ms, timings: res?.timings });
+    log.push({ at: Math.round(performance.now()), phase, name, verdict: res?.error || it.result?.verdict?.title, total: Math.round(total), waited: res?.queuedMs, checked: res?.ms, timings: res?.timings });
     host.setAttribute('data-log', JSON.stringify(log.slice(-60)));
   }
 
