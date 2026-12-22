@@ -1,7 +1,7 @@
 // Service worker: routes page requests to the offscreen analyzer, caches results per URL,
 // and keeps the toolbar badge in sync with what each tab found.
 
-const cache = new Map(); // phase + page host + url -> { at, result promise }
+const cache = new Map(); // phase + page origin + url -> { at, result promise }
 if (__DEV__) self.__slopCache = cache; // for test tooling
 const MAX_CACHE = 500, MAX_AGE = 10 * 60_000; // the same address can serve something else later
 let creating = null;
@@ -26,11 +26,11 @@ async function toOffscreen(msg) {
 
 // phase: 'fast' (C2PA + invisible-watermark) or 'deep' (Video Seal)
 function analyze(url, kind, phase, page, data) {
-  const key = `${phase}:${kind}:${url}`;
+  const key = `${phase}:${kind}:${page}:${url}`; // per origin: the same address can give another site something else
   const old = cache.get(key);
-  if (old && old.page === page && Date.now() - old.at < MAX_AGE) return old.p;
+  if (old && Date.now() - old.at < MAX_AGE) return old.p;
   const p = toOffscreen({ type: phase === 'deep' ? 'deep' : 'analyze', url, kind, page, data }).catch((e) => ({ url, kind, error: String(e?.message || e) }));
-  const entry = { at: Date.now(), page, p };
+  const entry = { at: Date.now(), p };
   cache.delete(key);
   cache.set(key, entry);
   if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
@@ -38,19 +38,17 @@ function analyze(url, kind, phase, page, data) {
   return p;
 }
 
-const hostOf = (u) => { try { return new URL(u).hostname; } catch { return ''; } };
-
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.target === 'offscreen') return false; // meant for the offscreen document
   if (msg?.type === 'analyze' || msg?.type === 'deep') {
-    analyze(msg.url, msg.kind, msg.type === 'deep' ? 'deep' : 'fast', hostOf(sender.url), msg.data).then(sendResponse);
+    analyze(msg.url, msg.kind, msg.type === 'deep' ? 'deep' : 'fast', sender.origin || '', msg.data).then(sendResponse);
     return true;
   }
   if (msg?.type === 'frame') {
     toOffscreen(msg).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
     return true;
   }
-  if (msg?.type === 'tally' && sender.tab?.id != null) {
+  if (msg?.type === 'tally' && sender.tab?.id != null && sender.frameId === 0) {
     const n = msg.found;
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: n ? String(n) : '' });
     chrome.action.setBadgeBackgroundColor({ tabId: sender.tab.id, color: '#5B21D6' });

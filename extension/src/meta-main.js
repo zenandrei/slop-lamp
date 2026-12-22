@@ -9,6 +9,7 @@
   window.__slopLampMeta = true;
 
   const AI_KEYS = /^(ai_label_info|ai_info_label|gen_ai_label_info|genai_label|ai_generated_label)$/; // Instagram first; others seen on Meta surfaces
+  const trim = (c, max) => { while (c.size > max) c.delete(c.keys().next().value); }; // endless feeds: keep the newest
   const seen = new Set();
   const all = []; // every hit so far: the content script starts later and asks for them
   if (__DEV__) window.__slopLampMetaHits = all;
@@ -85,34 +86,45 @@
       if (files) { h.files = files; hits.push(h); pendingFb.splice(i, 1); }
     }
     if (hits.length) { all.push(...hits); send(hits); }
+    if (all.length > 1000) all.splice(0, all.length - 1000);
+    if (pendingFb.length > 200) pendingFb.splice(0, pendingFb.length - 200);
+    trim(seen, 5000); trim(storyFiles, 1000);
   }
 
   // debug hook for test tooling: run the scanner on a string and report errors instead of swallowing them
   if (__DEV__) window.__slopLampMetaDebug = (t) => { try { const before = all.length; scan(JSON.parse(t)); return `ok, +${all.length - before} hits`; } catch (e) { return String(e && e.stack || e).slice(0, 400); } };
 
+  const FLAGS = /"(ai_label_info|ai_info_label|gen_ai_label_info|genai_label|ai_generated_label|was_detected_as_ai_generated|ai_generated_detected_info)"/;
+  // a flagged Facebook story may get its attachments in a later response
+  const useful = (text) => FLAGS.test(text) || (pendingFb.length > 0 && text.includes('"attachments"'));
   function parseAll(text) {
-    if (!text || text.indexOf('ai_') < 0) return;
-    // Facebook stories need their attachments too, so a page with AI flags is parsed as a whole
-    if (!/"(ai_label_info|ai_info_label|gen_ai_label_info|genai_label|ai_generated_label|was_detected_as_ai_generated|ai_generated_detected_info)"/.test(text) && !pendingFb.length) return;
+    if (!text || !useful(text)) return;
     const body = text.replace(/^for \(;;\);/, '');
-    try { scan(JSON.parse(body)); return; } catch { /* streamed: one JSON object per line */ }
-    for (const line of body.split('\n')) { if (line.includes('ai_')) { try { scan(JSON.parse(line)); } catch { /* skip */ } } }
+    let json;
+    try { json = JSON.parse(body); } catch { /* streamed: one JSON object per line */ }
+    if (json) return scan(json);
+    for (const line of body.split('\n')) {
+      if (!useful(line)) continue;
+      try { scan(JSON.parse(line)); } catch { /* not JSON */ }
+    }
   }
 
-  // 1. Data embedded in the page
-  // Big inline scripts are inserted before their text has finished streaming in, so a script is
-  // re-read whenever its length changes, not just the first time it's seen.
-  const scannedLen = new WeakMap();
-  const scanScripts = () => document.querySelectorAll('script[type="application/json"]').forEach((s) => {
-    const len = s.textContent.length;
-    if (scannedLen.get(s) === len) return;
-    scannedLen.set(s, len);
-    parseAll(s.textContent);
-  });
-  new MutationObserver(scanScripts).observe(document, { childList: true, subtree: true });
-  document.addEventListener('DOMContentLoaded', scanScripts);
-  window.addEventListener('load', scanScripts);
-  scanScripts();
+  // 1. Data embedded in the page. A big inline script appears before its text has finished streaming in,
+  // so it's read once something follows it, or once the document is complete.
+  const unread = new Set();
+  const readScripts = () => {
+    for (const s of unread) {
+      if (document.readyState === 'loading' && !s.nextSibling) continue;
+      unread.delete(s);
+      try { parseAll(s.textContent); } catch { /* never break the page */ }
+    }
+  };
+  const isData = (n) => n.nodeName === 'SCRIPT' && n.type === 'application/json';
+  const collect = (n) => { if (isData(n)) unread.add(n); else if (n.nodeType === 1 && n.firstElementChild) n.querySelectorAll('script[type="application/json"]').forEach((s) => unread.add(s)); };
+  new MutationObserver((muts) => { for (const m of muts) m.addedNodes.forEach(collect); if (unread.size) readScripts(); }).observe(document, { childList: true, subtree: true });
+  document.addEventListener('DOMContentLoaded', readScripts);
+  document.querySelectorAll('script[type="application/json"]').forEach((s) => unread.add(s));
+  readScripts();
 
   // 2. Posts loaded while scrolling: read copies of the site's API responses
   const interesting = (u) => /graphql|\/api\/v1\/|\/ajax\/|bulk-route-definitions/.test(String(u));

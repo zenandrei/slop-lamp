@@ -1,9 +1,14 @@
-// A server that never finishes sending an image: the "Scanning" chip must still clear.
+// A download that never finishes: the "Scanning" chip must still clear.
 import { chromium } from 'playwright';
 import http from 'node:http';
+import fs from 'node:fs';
 import path from 'node:path';
 const ext = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'extension');
+const image = fs.readFileSync(path.join(import.meta.dirname, 'media', 'ai.png'));
+let served = false;
 const server = http.createServer((req, res) => {
+  // the page gets its image; the extension's own download of it never finishes
+  if (req.url.startsWith('/stall') && !served) { served = true; return res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }).end(image); }
   if (req.url.startsWith('/stall')) { res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': 500000 }); res.write(Buffer.alloc(1000)); return; } // never ends
   res.writeHead(200, { 'content-type': 'text/html' }).end('<img src="/stall.jpg" style="display:block;width:400px;height:400px;background:#ccc">');
 }).listen(0, '127.0.0.1');

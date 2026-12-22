@@ -20,7 +20,7 @@ export function verdict(r) {
     const title = ai ? (changed ? 'AI credential, altered' : 'AI credential, not valid') : 'Credential not valid';
     return { tone: 'broken', title, sub: changed ? `Names ${who}, but the file has changed since` : "The credential doesn't check out" };
   }
-  if (c?.claudeProvided) return { tone: 'claude', title: 'Passed through Claude', sub: 'Claude may have made or edited it' };
+  if (c?.claudeProvided) return { tone: 'claude', title: 'Passed through Claude', sub: c.trusted ? 'Claude may have made or edited it' : `According to ${who}, signer not verified` };
   if (c) return { tone: 'signed', title: 'Signed', sub: c.trusted ? who : `${who}, signer not verified` };
   return { tone: 'none', title: 'No signals found', sub: 'No credentials or known watermarks' };
 }

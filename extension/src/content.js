@@ -5,6 +5,7 @@ import { VS_SIZE, VS_THRESHOLD } from '../../lib/videoseal.js';
 import { describeFailure } from '../../lib/c2pa-summary.js';
 import { scanPlatformLabels, scanMetaData } from './platform-labels.js';
 import { attachment, createLayers } from './layers.js';
+import { verdict } from './verdict.js';
 
 // One live instance per page. A newer build (extension update or dev self-reload) replaces the old one.
 if (window.__slopLamp !== __BUILD__) {
@@ -46,8 +47,9 @@ function main() {
   }
   window.__slopLampStop = stop;
   const orphaned = (e) => /context invalidated|Receiving end does not exist/i.test(String(e?.message || e));
-  // No answer within the deadline (extension restarted, analyzer stuck): give up so the chip never hangs.
-  const DEADLINE = { analyze: 60000, deep: 60000, frame: 10000, tally: 5000 };
+  // No answer at all (extension restarted, analyzer gone): give up. Each step has its own, shorter limits;
+  // this one is long because a page full of videos can wait in line for a while.
+  const DEADLINE = { analyze: 300000, deep: 300000, frame: 10000, tally: 5000 };
   async function send(msg) {
     if (!alive()) { stop(); throw new Error('stopped'); }
     let timer;
@@ -75,6 +77,7 @@ function main() {
 
   function srcOf(el) {
     if (el.tagName === 'IMG') return el.currentSrc || el.src;
+    if (el.srcObject) return ''; // a live stream plays instead of any file address
     return el.currentSrc || el.src || el.querySelector('source')?.src || '';
   }
 
@@ -109,13 +112,16 @@ function main() {
   function sourceChanged(el) {
     if (stopped) return;
     const it = items.get(el);
-    if (it) swapped(it); else if (el.isConnected) scan(el.closest('video, picture') || el);
+    if (it) { swapped(it); wake(it); } else if (el.isConnected) scan(el.closest('video, picture') || el);
   }
 
   // The same element now shows other media (feeds and players recycle them).
   function swapped(it) {
     if (!stopped && it.el.isConnected && (srcOf(it.el) !== it.url || (it.el.srcObject || null) !== it.stream)) reset(it);
   }
+
+  // On screen but not checked yet: it had to load or grow first.
+  const wake = (it) => { if (it.visible && it.state === 'idle' && settings.auto) analyze(it); };
 
   // Posts that left the page: feeds remove them as you scroll. Moved elements come back within a moment.
   function prune() {
@@ -125,6 +131,7 @@ function main() {
       it.lostAt ||= performance.now();
       if (performance.now() - it.lostAt < 2000) continue;
       it.gen++;
+      deferred.delete(it);
       clearInterval(it.liveTimer);
       if (openItem === it) closeCard();
       it.mark?.remove(); it.mark = null;
@@ -142,29 +149,33 @@ function main() {
     it.url = srcOf(it.el); it.state = 'idle'; it.result = null; it.live = []; it.deep = 'none';
     // the element now shows something else: drop everything known about the old media
     clearInterval(it.liveTimer); it.liveTimer = 0; it.liveDone = false; it.liveBlocked = false;
-    it.fileError = null; it.platform = null; it.pixelsOnly = false; it.retried = false; it.scanT = 0; it.attached = null; it.coveredAt = undefined;
+    it.fileError = null; it.platform = null; it.pixelsOnly = false; it.retried = false; it.asked = false; it.liveEnough = false; it.scanT = 0; it.attached = null; it.coveredAt = undefined;
     if (openItem === it) closeCard();
-    if (it.visible && settings.auto) analyze(it);
+    deferred.delete(it);
+    tally();
+    wake(it);
   }
 
   // ---------- analysis ----------
   function bigEnough(it) {
     const r = it.el.getBoundingClientRect();
     if (r.width < 96 || r.height < 96) return false;
-    if (it.kind === 'image' && it.el.complete && it.el.naturalWidth && it.el.naturalWidth * it.el.naturalHeight < 128 * 128) return false;
+    // not loaded, blocked or broken images have no size yet; they get another look when they load
+    if (it.kind === 'image' && it.el.naturalWidth * it.el.naturalHeight < 128 * 128) return false;
     return true;
   }
 
   // Background tabs wait: only the tab you're looking at uses the analyzer.
-  const deferred = new Set();
+  const deferred = new Map(); // item -> what to do with it
   function whenShown(it, fn) {
     if (!document.hidden) return false;
-    deferred.add(() => fn(it));
+    const gen = it.gen;
+    deferred.set(it, () => { if (it.gen === gen && items.has(it.el)) fn(it); });
     return true;
   }
   on(document, 'visibilitychange', () => {
     if (document.hidden) return;
-    const jobs = [...deferred];
+    const jobs = [...deferred.values()];
     deferred.clear();
     jobs.forEach((f) => f());
   });
@@ -177,7 +188,10 @@ function main() {
     fr.readAsDataURL(blob);
   });
   async function readInMemory(it) {
-    let blob = await fetch(it.url).then((r) => r.blob()).catch(() => null);
+    const res = await fetch(it.url).catch(() => null);
+    if (Number(res?.headers.get('content-length')) > MAX_IN_MEMORY) { res.body?.cancel(); throw new Error('too large'); }
+    let blob = await res?.blob().catch(() => null);
+    if (it.el.naturalWidth * it.el.naturalHeight > 24e6 && !blob) throw new Error('too large');
     if (!blob && it.kind === 'image' && it.el.naturalWidth) {
       // The page released the file after showing it. The pixels are still on screen, so the watermark
       // checks can run, but the Content Credentials went with the file.
@@ -193,10 +207,11 @@ function main() {
   async function analyze(it, asked = false) {
     if (whenShown(it, (x) => x.state === 'idle' && (asked || settings.auto) && analyze(x, asked))) return;
     if (!asked && !bigEnough(it)) return;
+    if (it.state === 'pending') return;
     const gen = it.gen, t0 = performance.now();
     const stale = () => stopped || it.gen !== gen;
     const goLive = () => { it.state = 'live-only'; ensureMark(it); render(it); tally(); startLive(it); };
-    it.asked = asked;
+    it.asked ||= asked;
     const inMemory = it.url.startsWith('blob:');
     if (it.kind === 'video' && !inMemory && !/^https?:/.test(it.url)) return goLive();
     it.state = 'pending';
@@ -223,7 +238,7 @@ function main() {
     it.deep = res?.deepPending ? 'waiting' : 'none';
     render(it); tally();
     logLine(it, res, performance.now() - t0, 'first look');
-    if (it.deep === 'waiting' && (it.visible || asked)) deepCheck(it);
+    if (it.deep === 'waiting' && (it.visible || it.asked)) deepCheck(it);
   }
 
   // Video Seal: slower (~350 ms a frame without a GPU), so it runs after the fast checks and only for media on screen.
@@ -236,8 +251,8 @@ function main() {
     const stale = () => stopped || it.gen !== gen;
     let res;
     try {
-      // the analyzer keeps only a few videos, and can't open this tab's in-memory ones itself
-      const data = it.kind === 'video' && it.url.startsWith('blob:') ? await readInMemory(it).catch(() => null) : undefined;
+      // the analyzer keeps files only briefly, and can't open this tab's in-memory ones itself
+      const data = it.url.startsWith('blob:') ? await readInMemory(it).catch(() => null) : undefined;
       if (stale()) return;
       res = await send({ type: 'deep', url: it.url, kind: it.kind, data: data || undefined });
     } catch (e) { res = { error: String(e?.message || e) }; }
@@ -246,7 +261,8 @@ function main() {
     if (res?.error) it.deepError = res.error;
     else {
       const { timings, ms, queuedMs, url: _u, kind: _k, ...rest } = res;
-      it.result = { ...it.result, ...rest, deepMs: ms, timings: { ...it.result?.timings, ...timings } };
+      const all = { ...it.result, ...rest, deepMs: ms, timings: { ...it.result?.timings, ...timings } };
+      it.result = { ...all, verdict: verdict(all) };
     }
     render(it); tally();
     if (openItem === it) paintUV(it);
@@ -276,11 +292,12 @@ function main() {
   function startLive(it) {
     if (it.liveTimer || it.liveDone) return;
     const v = it.el, gen = it.gen;
-    const finish = () => { clearInterval(it.liveTimer); it.liveTimer = 0; it.liveDone = true; render(it); tally(); };
+    const finish = (enough) => { it.liveEnough = enough; clearInterval(it.liveTimer); it.liveTimer = 0; it.liveDone = true; render(it); tally(); };
     const cv = new OffscreenCanvas(VS_SIZE, VS_SIZE);
     const g = cv.getContext('2d', { willReadFrequently: true });
     let busy = false;
     it.liveTimer = setInterval(async () => {
+      if (!busy && v.ended && it.live.length) return finish(it.live.length >= 3); // a short clip, seen to its end
       if (busy || v.paused || v.ended || v.readyState < 2 || !it.visible || document.hidden) return;
       busy = true;
       try {
@@ -292,11 +309,11 @@ function main() {
         if (it.gen !== gen) return; // the player moved on to another video
         if (!r || r.error) throw new Error(r?.error || 'no answer');
         it.live.push({ t, meanAbs: r.meanAbs });
-        if (liveSettled(it.live)) finish(); else { render(it); tally(); }
+        if (liveSettled(it.live)) finish(true); else { render(it); tally(); }
       } catch (e) {
         if (stopped || it.gen !== gen) return;
-        if (e?.name === 'SecurityError') { it.liveBlocked = true; finish(); }
-        else if ((it.liveFails = (it.liveFails || 0) + 1) >= 5) { it.deepError = String(e?.message || e); finish(); }
+        if (e?.name === 'SecurityError') { it.liveBlocked = true; finish(false); }
+        else if ((it.liveFails = (it.liveFails || 0) + 1) >= 5) { it.deepError = String(e?.message || e); finish(false); }
       } finally { busy = false; }
     }, 1000); // one frame a second, so the sample covers more than one shot
   }
@@ -324,11 +341,12 @@ function main() {
     }
     if (it.state === 'pending') return { tone: 'pending', title: 'Scanning', sub: '' };
     if (it.state === 'live-only') {
-      if (it.liveDone && it.live.length) return { tone: 'none', title: 'No signals found', sub: `In ${it.live.length} sampled frames` };
-      if (it.liveDone) return { tone: 'none', title: "Couldn't check", sub: it.liveBlocked ? 'The site blocks reading this video' : it.deepError || '', failed: true };
+      if (it.liveDone && it.liveEnough) return { tone: 'none', title: 'No signals found', sub: `In ${it.live.length} sampled frames` };
+      if (it.liveDone) return { tone: 'none', title: "Couldn't check", sub: it.liveBlocked ? 'The site blocks reading this video' : it.deepError || 'Too little of it played', failed: true };
       return { tone: 'none', title: 'Watching frames', sub: 'This video can only be checked while it plays', open: true };
     }
     if (it.state === 'error') return { tone: 'none', title: "Couldn't check", sub: it.result?.error || '', failed: true };
+    if (v?.tone === 'none' && it.result.c2paError) return { ...v, title: "Couldn't check", sub: "Its credentials couldn't be read", failed: true };
     if (v?.tone === 'none' && it.deepError) return { ...v, sub: "Video Seal couldn't be checked", failed: true };
     if (v?.tone === 'none' && it.deep !== 'done' && it.deep !== 'none') return { ...v, open: true };
     return v || { tone: 'none', title: 'No signals found', sub: '' };
@@ -414,8 +432,9 @@ function main() {
   function place(it) {
     const m = it.mark;
     if (!m) return;
+    if (!it.visible) { m.hidden = true; return; } // before measuring anything: long pages have many of these
     const r = it.el.getBoundingClientRect();
-    const v = it.visible && r.width >= 2 && r.height >= 2 ? visibleRect(it, r) : null;
+    const v = r.width >= 2 && r.height >= 2 ? visibleRect(it, r) : null;
     m.hidden = !v;
     if (!v) return;
     // how much is cropped on each side; the frame, stamp, lamp and track stay inside what's visible
@@ -443,7 +462,7 @@ function main() {
   const holdsMedia = (t) => { for (const it of items.values()) if (it.visible && it.mark && t instanceof Element && t.contains(it.el)) return true; return false; };
   on(document, 'transitionrun', (e) => { if (/transform|translate|left|top|width|height|margin|scale/.test(e.propertyName) && holdsMedia(e.target)) chase(700); }, { passive: true, capture: true });
   on(document, 'pointermove', (e) => { if (e.buttons) schedule(); }, { passive: true, capture: true });
-  every(() => { if (!alive()) return stop(); for (const it of items.values()) swapped(it); prune(); schedule(); }, 600); // catch layout shifts, and notice if we've been orphaned
+  every(() => { if (!alive()) return stop(); for (const it of items.values()) { swapped(it); wake(it); } prune(); schedule(); }, 600); // catch layout shifts, and notice if we've been orphaned
 
   // ---------- seal track (videos) ----------
   function drawTrack(it) {
@@ -571,12 +590,12 @@ function main() {
     svg.classList.add('seal');
     svg.setAttribute('viewBox', '0 0 200 200');
     const id = `arc${Math.random().toString(36).slice(2)}`;
-    const ring = `${(c.signer || 'Unknown signer')} ✦ ${c.validationState === 'Trusted' ? 'on the C2PA trust list' : c.validationState === 'Valid' ? 'valid signature' : 'signature broken'} ✦ `;
+    const ring = `${(c.signer || 'Unknown signer')} ✦ ${c.validationState === 'Trusted' ? 'on the C2PA trust list' : c.validationState === 'Valid' ? 'signer not verified' : 'not valid'} ✦ `;
     svg.innerHTML = `<defs><path id="${id}" d="M100,100 m-62,0 a62,62 0 1,1 124,0 a62,62 0 1,1 -124,0"/></defs>
       <circle cx="100" cy="100" r="76"/><circle cx="100" cy="100" r="50" style="animation-delay:.25s"/>
       <text><textPath href="#${id}" textLength="388">${esc(ring.repeat(ring.length < 40 ? 2 : 1))}</textPath></text>
-      <text class="center" x="100" y="96">${esc({ ai: 'AI-made', broken: 'Altered', claude: 'Via Claude', signed: 'Signed' }[v.tone] || 'Signed')}</text>
-      <text class="center" x="100" y="116" style="font:12px var(--sans);fill:var(--haze)">${esc(c.model || (c.aiGenerated ? 'AI-generated' : ''))}</text>`;
+      <text class="center" x="100" y="96">${esc({ ai: c.aiGenerated ? 'AI-made' : 'AI-edited', broken: c.failures.some((x) => /Hash\.mismatch$/.test(x)) ? 'Altered' : 'Not valid', claude: 'Via Claude', signed: 'Signed' }[v.tone] || 'Signed')}</text>
+      <text class="center" x="100" y="116" style="font:12px var(--sans);fill:var(--haze)">${esc(c.model || (c.aiGenerated ? 'AI-generated' : c.aiEdited ? 'Edited with AI' : ''))}</text>`;
     return svg;
   }
 
@@ -614,7 +633,7 @@ function main() {
     if (c) {
       const trust = c.validationState === 'Trusted' ? '<span class="ok">On the C2PA trust list</span>'
         : c.validationState === 'Valid' ? 'Valid, but the signer isn\u2019t on the trust list'
-        : '<span class="warn">Signature doesn\u2019t match the file</span>';
+        : `<span class="warn">${c.failures.some((x) => /Hash\.mismatch$/.test(x)) ? 'The file changed after it was signed' : 'Not valid'}</span>`;
       const fails = [...new Set(c.failures)].filter((f) => f !== 'signingCredential.untrusted' || c.validationState === 'Invalid');
       html += `<section><h3>Content Credentials <small>${esc(c.validationState)}</small></h3><dl>
         <dt>Signed by</dt><dd>${esc(c.signer)}${c.issuer && c.issuer !== c.signer ? `<br><span style="color:var(--haze)">${esc(c.issuer)}</span>` : ''}</dd>
@@ -720,18 +739,22 @@ function main() {
   chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
     if (stopped) return false;
     if (msg.type === 'list') {
-      // status: found | clean | open (still being checked) | failed
-      sendResponse([...items.values()].filter((it) => it.state !== 'idle').map((it) => {
+      const counts = { found: 0, clean: 0, open: 0, failed: 0 }, found = [];
+      for (const it of items.values()) {
+        if (it.state === 'idle' && !it.platform) continue;
         const v = currentVerdict(it);
         const status = v.tone === 'pending' || (v.tone === 'none' && v.open) ? 'open' : v.tone !== 'none' ? 'found' : v.failed ? 'failed' : 'clean';
-        return { id: it.id, kind: it.kind, url: it.url, status, tone: v.tone, title: v.title, sub: v.sub };
-      }));
+        counts[status]++;
+        if (status === 'found' && found.length < 200) found.push({ id: it.id, tone: v.tone, title: v.title, sub: v.sub });
+      }
+      sendResponse({ counts, found });
     } else if (msg.type === 'reveal') {
       const it = [...items.values()].find((x) => x.id === msg.id);
       if (it) { it.el.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => { if (openItem !== it) toggleOpen(it); }, 450); }
     } else if (msg.type === 'scan') {
       // the whole page, not just what's on screen; icons and thumbnails are still skipped
       for (const it of items.values()) {
+        it.asked = true;
         if (it.state === 'idle' && bigEnough(it)) analyze(it, true);
         else if (it.deep === 'waiting') deepCheck(it);
       }

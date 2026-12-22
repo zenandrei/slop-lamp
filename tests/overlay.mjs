@@ -23,9 +23,11 @@ get('${AI}').then((b) => { blobimg.src = URL.createObjectURL(b); });
 get('/videoseal.jpg').then((b) => { const u = URL.createObjectURL(b); released.onload = () => URL.revokeObjectURL(u); released.src = u; });
 get('/videoseal.mp4').then((b) => { blobvid.src = URL.createObjectURL(b); });
 </script>`;
+let logins = 0;
 const server = http.createServer((q, r) => {
   const p = path.join(media, q.url.split('?')[0]);
   if (q.url.startsWith('/slow')) return setTimeout(() => fs.createReadStream(path.join(media, 'ai.png')).pipe(r.writeHead(200)), 2500);
+  if (q.url.startsWith('/login')) return logins++ ? r.writeHead(200, { 'content-type': 'text/html' }).end('<h1>Sign in</h1>') : fs.createReadStream(path.join(media, 'clean.jpg')).pipe(r.writeHead(200, { 'cache-control': 'no-store' }));
   if (q.url === '/') return r.writeHead(200, { 'content-type': 'text/html' }).end(html);
   if (!fs.existsSync(p)) return r.writeHead(404).end();
   r.writeHead(200, { 'content-length': fs.statSync(p).size }); fs.createReadStream(p).pipe(r);
@@ -33,6 +35,7 @@ const server = http.createServer((q, r) => {
 await new Promise((r) => server.once('listening', r));
 const ctx = await chromium.launchPersistentContext('', { channel: 'chromium', headless: true, viewport: { width: 1440, height: 1000 },
   args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--autoplay-policy=no-user-gesture-required'] });
+let [sw] = ctx.serviceWorkers(); sw ??= await ctx.waitForEvent('serviceworker');
 const page = await ctx.newPage();
 await page.goto(`http://127.0.0.1:${server.address().port}/`);
 const marks = async () => JSON.parse((await page.getAttribute('slop-lamp', 'data-marks')) || '{}');
@@ -65,6 +68,12 @@ check('clean image: nothing invisible catches clicks', under === 'reuse', under)
 await page.evaluate(() => document.getElementById('lazy').remove());
 await page.waitForTimeout(5000); m = await marks();
 check('removed image is forgotten', !m.lazy && !JSON.parse(await page.getAttribute('slop-lamp', 'data-items')).includes('lazy'), m.lazy);
+// a page that answers with something that isn't an image is not a clean result
+const list = () => sw.evaluate(async () => chrome.tabs.sendMessage((await chrome.tabs.query({ url: 'http://127.0.0.1/*' }))[0].id, { type: 'list' }, { frameId: 0 }));
+await page.evaluate(() => { document.getElementById('reuse').src = '/login.png'; });
+await page.waitForTimeout(4500); m = await marks();
+const l = await list();
+check('unreadable file counts as failed, not clean', l.counts.failed === 1, l.counts);
 const a = await marks(); await page.waitForTimeout(4000); const b = await marks();
 check('clean streamed video: sampling stops', a.clean?.live >= 8 && a.clean.live === b.clean.live && b.clean.live <= 20, [a.clean, b.clean]);
 check('watermarked streamed video: found, sampling stops', b.wm?.tone === 'mark' && a.wm.live === b.wm.live && b.wm.live <= 20, [a.wm, b.wm]);

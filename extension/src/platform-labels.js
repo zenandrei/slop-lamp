@@ -6,7 +6,8 @@ const META_HOST = /(^|\.)(instagram|facebook|threads)\.(com|net)$/;
 export const isMetaSite = () => META_HOST.test(location.hostname);
 const metaName = () => (/instagram\./.test(location.hostname) ? 'Instagram' : /threads\./.test(location.hostname) ? 'Threads' : 'Facebook');
 // where YouTube puts its disclosure, as opposed to comments and other people's text
-const YOUTUBE_INFO = 'ytd-watch-metadata, ytd-structured-description-content-renderer, ytd-reel-player-overlay-renderer, ytd-reel-video-renderer[is-active]';
+const youtubeShorts = () => location.pathname.startsWith('/shorts/');
+const youtubeInfo = () => (youtubeShorts() ? 'ytd-reel-video-renderer[is-active]' : 'ytd-watch-metadata, ytd-structured-description-content-renderer');
 
 const SITES = [
   {
@@ -33,9 +34,9 @@ const SITES = [
     // player in the DOM, so it is tied to the page's main video instead of the nearest media.
     name: () => 'YouTube',
     host: /(^|\.)youtube\.com$/,
-    find: () => [...document.querySelectorAll(YOUTUBE_INFO)].flatMap((box) => [...box.querySelectorAll('span, div, yt-formatted-string, p')]).filter((e) => !e.closest('#comments, ytd-comments') && leafText(e,
+    find: () => [...document.querySelectorAll(youtubeInfo())].flatMap((box) => [...box.querySelectorAll('span, div, yt-formatted-string, p')]).filter((e) => !e.closest('#comments, ytd-comments') && leafText(e,
       /^(Altered or synthetic content|Изменённый или синтетический контент|Измененный или синтетический контент|Contenido alterado o sintético|Conteúdo alterado ou sintético|Contenu retouché ou synthétique|Veränderte oder synthetische Inhalte|Contenuti alterati o sintetici)$/i)),
-    media: () => [...document.querySelectorAll('#movie_player video, ytd-reel-video-renderer[is-active] video, ytd-shorts video')].slice(0, 1),
+    media: () => [document.querySelector(youtubeShorts() ? 'ytd-reel-video-renderer[is-active] video, #shorts-player video' : '#movie_player video')],
     meaning: () => 'YouTube shows this when the creator discloses realistic altered or synthetic content, or the video carries Content Credentials from an AI tool.',
   },
   {
@@ -136,10 +137,17 @@ export function scanMetaData() {
 }
 
 const mediaIn = (box) => [...box.querySelectorAll('video, img')].filter(big);
-/** The smallest container around a label or link that also holds large media. */
+const POST = 'article, [role="article"], [data-e2e="recommend-list-item-container"], [data-test-id="closeup-container"]';
+/** The smallest container around a label or link that also holds large media, without leaving its post. */
 function nearestWithMedia(el) {
+  const post = el.closest(POST);
   let box = el.parentElement;
-  for (let i = 0; box && i < 14; i++, box = box.parentElement) if (mediaIn(box).length) return box;
+  for (let i = 0; box && i < 14; i++, box = box.parentElement) {
+    // no post around it, and several posts inside: that's the feed, and this post's media hasn't loaded yet
+    if (!post && box.querySelectorAll(POST).length > 1) return null;
+    if (mediaIn(box).length) return box;
+    if (box === post) return null;
+  }
   return null;
 }
 

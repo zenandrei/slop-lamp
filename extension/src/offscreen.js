@@ -68,9 +68,9 @@ function sniffMime(bytes, fallbackUrl, headerType) {
   return EXT_MIME[ext] || '';
 }
 
-// Cookies go along only to the page's own site, as with any image there. Chrome treats requests from an
-// extension as same-site, so without this a page could make us fetch other sites with your logins.
-const ownSite = (src, page) => { try { const h = new URL(src).hostname, p = page.replace(/^www\./, ''); return !!p && (h === p || h.endsWith(`.${p}`)); } catch { return false; } };
+// Cookies go along only to the page's own origin. Chrome treats requests from an extension as same-site,
+// so without this a page could make us fetch other sites with your logins.
+const ownOrigin = (src, page) => { try { return !!page && new URL(src).origin === page; } catch { return false; } };
 
 // Every download has a deadline and a size limit, counted as it arrives: a stalled or endless response
 // must not keep an item "Scanning" or fill the memory.
@@ -80,11 +80,11 @@ async function fetchMedia(src, maxBytes, page) {
   const get = (credentials, redirect) => fetch(src, { credentials, redirect, signal: ctl.signal });
   try {
     // with cookies, don't follow redirects: they may lead to another site
-    const own = /^https?:/.test(src) && ownSite(src, page || '');
+    const own = /^https?:/.test(src) && ownOrigin(src, page);
     const res = own ? await get('include', 'error').catch((e) => { if (e.name === 'AbortError') throw e; return get('omit', 'follow'); }) : await get('omit', 'follow');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const tooLarge = (n) => new Error(`too large (over ${Math.round(n / 1e6)} MB)`);
-    if (Number(res.headers.get('content-length') || 0) > maxBytes) throw tooLarge(maxBytes);
+    if (Number(res.headers.get('content-length') || 0) > maxBytes) { ctl.abort(); throw tooLarge(maxBytes); }
     const parts = [];
     let size = 0;
     for (const reader = res.body.getReader(); ;) {
@@ -127,7 +127,8 @@ async function readC2pa(blob) {
   } catch (e) {
     const m = String(e?.message || e);
     console.warn('c2pa', blob.type, m);
-    if (/ManifestNotFound|JumbfNotFound|not found|NotFound/i.test(m)) return null;
+    // no manifest, or a format that can't hold one
+    if (/ManifestNotFound|JumbfNotFound|not found|NotFound|unsupported|InvalidAsset/i.test(m)) return null;
     return { error: m.slice(0, 160) };
   } finally {
     await reader?.free?.();
@@ -174,7 +175,8 @@ function vsSummary(frames, times) {
 const timed = async (tm, k, fn) => { const t = performance.now(); try { return await fn(); } finally { tm[k] = Math.round(performance.now() - t); } };
 
 // What the deep phase needs from the fast one, so it doesn't fetch or decode again.
-const stash = new Map(); // url -> { fast, px256?, blob? }
+const stash = new Map(); // page origin + url -> { px256?, blob? }
+const stashKey = (page, src) => `${page || ''} ${src}`;
 function keep(url, entry) {
   stash.delete(url); stash.set(url, entry);
   while (stash.size > 150) stash.delete(stash.keys().next().value);
@@ -190,6 +192,8 @@ async function imageFast(src, page, pre) {
   const [c2paRes, bitmap] = await Promise.all([timed(tm, 'c2pa', () => readC2pa(blob)), timed(tm, 'decode', () => createImageBitmap(blob).catch(() => null))]);
   r.c2pa = c2paRes?.error ? null : c2paRes;
   if (c2paRes?.error) r.c2paError = c2paRes.error;
+  // a login page or a broken file: that's not a clean image
+  if (!bitmap && !r.c2pa) throw new Error('not a readable image');
   let px256 = null;
   if (bitmap) {
     r.width = bitmap.width; r.height = bitmap.height;
@@ -201,18 +205,18 @@ async function imageFast(src, page, pre) {
     bitmap.close();
   }
   r.verdict = verdict(r);
-  keep(src, { fast: r, px256 });
+  keep(stashKey(page, src), { px256 });
   return r;
 }
 
-async function imageDeep(src, page) {
-  let e = stash.get(src);
-  if (!e?.px256) { await imageFast(src, page); e = stash.get(src); }
+async function imageDeep(src, page, pre) {
+  let e = stash.get(stashKey(page, src));
+  if (!e?.px256) { await imageFast(src, page, pre); e = stash.get(stashKey(page, src)); }
   if (!e?.px256) return { url: src, kind: 'image', deepPending: false };
   const tm = {};
   const videoseal = await timed(tm, 'videoseal', async () => vsSummary([await vsLogits(e.px256)], [0]));
   tm.backend = vsBackend;
-  return { url: src, kind: 'image', videoseal, verdict: verdict({ ...e.fast, videoseal }), timings: tm, deepPending: false };
+  return { url: src, kind: 'image', videoseal, timings: tm, deepPending: false };
 }
 
 function seek(video, t) {
@@ -246,16 +250,18 @@ async function videoFast(src, page, pre) {
   const r = { url: src, kind: 'video', type: blob.type, bytes: blob.size, timings: tm };
   const c2paRes = await timed(tm, 'c2pa', () => readC2pa(blob));
   r.c2pa = c2paRes?.error ? null : c2paRes;
+  if (c2paRes?.error) r.c2paError = c2paRes.error;
   await timed(tm, 'probe', () => withVideo(blob, (v) => { r.duration = v.duration; r.width = v.videoWidth; r.height = v.videoHeight; }).catch(() => {}));
+  if (!r.width && !r.c2pa) throw new Error('not a readable video'); // the page samples it while it plays
   r.deepPending = !!r.width;
   r.verdict = verdict(r);
-  keep(src, { fast: r, blob });
+  keep(stashKey(page, src), { blob });
   return r;
 }
 
 async function videoDeep(src, page, pre) {
-  let e = stash.get(src);
-  if (!e?.blob) { await videoFast(src, page, pre); e = stash.get(src); }
+  let e = stash.get(stashKey(page, src));
+  if (!e?.blob) { await videoFast(src, page, pre); e = stash.get(stashKey(page, src)); }
   const tm = {}, t0 = performance.now();
   const out = await withVideo(e.blob, async (video) => {
     const d = video.duration, w = video.videoWidth, h = video.videoHeight;
@@ -279,7 +285,7 @@ async function videoDeep(src, page, pre) {
   });
   tm.frames = Math.round(performance.now() - t0);
   tm.backend = vsBackend;
-  return { url: src, kind: 'video', ...out, verdict: verdict({ ...e.fast, ...out }), timings: tm, deepPending: false };
+  return { url: src, kind: 'video', ...out, timings: tm, deepPending: false };
 }
 
 // Steady-state micro-benchmark, used by tests/bench.mjs.
@@ -338,7 +344,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const video = msg.kind === 'video';
   const p = msg.type === 'bench' ? schedule('deep', bench)
     : msg.type === 'frame' ? schedule('deep', () => analyzeFrame(msg), { front: true }) // live frames jump the deep line
-    : msg.type === 'deep' ? schedule('deep', () => (video ? videoDeep(msg.url, msg.page, msg.data && fromMessage(msg.data)) : imageDeep(msg.url, msg.page)))
+    : msg.type === 'deep' ? schedule('deep', () => (video ? videoDeep : imageDeep)(msg.url, msg.page, msg.data && fromMessage(msg.data)))
     // a slot covers the download and the first look, so finished files don't pile up in memory
     : withSlot(async () => {
       const pre = msg.data ? fromMessage(msg.data) : await download(msg.url, video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES, msg.page);
