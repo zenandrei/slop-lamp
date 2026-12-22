@@ -1,0 +1,10 @@
+node_modules/
+extension/dist/
+extension/vendor/
+extension/models/
+extension/build-id.txt
+release/
+# local research files, not part of the extension
+lab/
+.env
+.DS_Store

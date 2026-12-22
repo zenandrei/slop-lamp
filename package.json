@@ -1,0 +1,26 @@
+{
+  "name": "slop-lamp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Chrome extension that finds AI credentials, hidden watermarks and platform AI labels on images and videos, on your device.",
+  "repository": "github:zenandrei/slop-lamp",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs --release",
+    "test": "node tests/run.mjs"
+  },
+  "dependencies": {
+    "@contentauth/c2pa-web": "^0.17.5",
+    "onnxruntime-web": "^1.31.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "sharp": "^0.35.6"
+  }
+}
