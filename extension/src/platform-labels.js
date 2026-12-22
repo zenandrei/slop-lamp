@@ -117,12 +117,12 @@ export function scanMetaData() {
   const out = [];
   // images: exact CDN file name match
   for (const img of document.images) {
-    const hit = big(img) && byFile.get(fileKey(img.currentSrc || img.src));
-    if (hit) out.push({ media: [img], source: name, text: hit.text, meaning: describe(name, hit, meaning), via: 'data' });
+    const hit = byFile.size && byFile.get(fileKey(img.currentSrc || img.src));
+    if (hit && big(img)) out.push({ media: [img], source: name, text: hit.text, meaning: describe(name, hit, meaning), via: 'data' });
   }
-  // videos (blob: URLs) and anything else: through the post's /p/CODE/ or /reel/CODE/ link
-  const codeOf = (path) => (path?.match(/\/(?:p|reels?)\/([\w-]+)/) || [])[1];
-  const links = [...document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]')].map((a) => ({ a, code: codeOf(a.getAttribute('href')) })).filter((l) => l.code);
+  // videos (blob: URLs) and anything else: through the post's /p/CODE, /post/CODE (Threads) or /reel/CODE link
+  const codeOf = (path) => (path?.match(/\/(?:p|post|reels?)\/([\w-]+)/) || [])[1];
+  const links = [...document.querySelectorAll('a[href*="/p/"], a[href*="/post/"], a[href*="/reel/"]')].map((a) => ({ a, code: codeOf(a.getAttribute('href')) })).filter((l) => l.code);
   const add = (hit, media) => { if (media.length) out.push({ media, source: name, text: hit.text, meaning: describe(name, hit, meaning), via: 'data' }); };
   const here = byCode.get(codeOf(location.pathname));
   if (here) add(here, [document.querySelector('main video, article video')].filter((v) => v && big(v)));
@@ -131,11 +131,12 @@ export function scanMetaData() {
     if (!hit) continue;
     const box = nearestWithMedia(a);
     // a container that also links to other posts is too wide
-    if (box && !links.some((l) => l.code !== code && box.contains(l.a))) add(hit, mediaIn(box).filter((m) => m.tagName === 'VIDEO' || byFile.get(fileKey(m.currentSrc || m.src)) === hit));
+    if (box && !links.some((l) => l.code !== code && box.contains(l.a))) add(hit, ownMedia(box, a).filter((m) => m.tagName === 'VIDEO' || byFile.get(fileKey(m.currentSrc || m.src)) === hit));
   }
   return out;
 }
 
+const ownMedia = (box, el) => mediaIn(box).filter((m) => m.closest(POST) === el.closest(POST));
 const mediaIn = (box) => [...box.querySelectorAll('video, img')].filter(big);
 const POST = 'article, [role="article"], [data-e2e="recommend-list-item-container"], [data-test-id="closeup-container"]';
 /** The smallest container around a label or link that also holds large media, without leaving its post. */
@@ -145,7 +146,8 @@ function nearestWithMedia(el) {
   for (let i = 0; box && i < 14; i++, box = box.parentElement) {
     // no post around it, and several posts inside: that's the feed, and this post's media hasn't loaded yet
     if (!post && box.querySelectorAll(POST).length > 1) return null;
-    if (mediaIn(box).length) return box;
+    // media in a quoted post or a comment isn't this post's
+    if (mediaIn(box).some((m) => m.closest(POST) === post)) return box;
     if (box === post) return null;
   }
   return null;
@@ -165,7 +167,7 @@ export function scanPlatformLabels() {
     }
     const box = nearestWithMedia(label);
     // a container with another post's label in it is too wide
-    if (box && !labels.some((l) => box.contains(l) && !l.contains(label) && !label.contains(l))) out.push({ ...found, media: mediaIn(box) });
+    if (box && !labels.some((l) => box.contains(l) && !l.contains(label) && !label.contains(l))) out.push({ ...found, media: ownMedia(box, label) });
   }
   return out.filter((x) => x.media.length);
 }

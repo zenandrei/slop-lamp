@@ -6,7 +6,7 @@ Last updated: 22 December 2026. Slop Lamp is published by Recordo LLC.
 
 ## What it reads, and why
 
-- **Images and videos on the pages you visit**, to look for AI signals in them. To read the original file, the extension downloads it again from the site that serves it. Your browser makes that request the same way the page does, cookies included, so private media you can already see can be checked. The file goes to no one else.
+- **Images and videos on the pages you visit**, to look for AI signals in them. To read the original file, the extension downloads it again from the site that serves it. Your sign-in cookies go along only when the file is on the page's own site, so private media you can already see there can be checked. The file goes to no one else.
 - **Labels and post data on Instagram, Facebook, Threads, TikTok, YouTube, Pinterest and LinkedIn**, to find the site's own AI label. On Instagram, Facebook and Threads this includes reading the data the site itself loads for its posts. Only the AI flags and the media file names they belong to are used.
 
 All of this is processed in your browser's memory and dropped when the tab or the browser closes.

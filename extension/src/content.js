@@ -204,6 +204,16 @@ function main() {
   }
 
   // `asked`: the person asked for this check, so it runs even for small or off-screen media
+  // Reading a file here and passing it on holds it in memory a few times over, so only two at a time.
+  let transfers = 0;
+  const transferQueue = [];
+  async function transfer(fn) {
+    if (transfers >= 2) await new Promise((r) => transferQueue.push(r));
+    transfers++;
+    try { return await fn(); } finally { transfers--; transferQueue.shift()?.(); }
+  }
+  const sameOrigin = (u) => { try { return new URL(u).origin === location.origin; } catch { return false; } };
+
   async function analyze(it, asked = false) {
     if (whenShown(it, (x) => x.state === 'idle' && (asked || settings.auto) && analyze(x, asked))) return;
     if (!asked && !bigEnough(it)) return;
@@ -217,15 +227,24 @@ function main() {
     it.state = 'pending';
     it.t0 = t0;
     ensureMark(it); render(it);
-    let res, data;
-    if (inMemory) { // ChatGPT and other web apps: the file exists only in this tab, so read it here and send the bytes along
-      data = await readInMemory(it).catch(() => null);
-      if (stale()) return;
-      if (!data && it.kind === 'video') return goLive(); // a live stream, not a file
-    }
+    const ask = (data) => send({ type: 'analyze', url: it.url, kind: it.kind, data });
+    // the file is read here, in the page's own context, and its bytes are sent along
+    const askWithBytes = () => transfer(async () => {
+      if (stale()) return null;
+      const data = await readInMemory(it).catch(() => null);
+      return data && !stale() ? ask(data) : null;
+    });
+    let res;
     try {
-      if (inMemory && !data) throw new Error('the page already discarded this file');
-      res = await send({ type: 'analyze', url: it.url, kind: it.kind, data });
+      if (inMemory) { // ChatGPT and other web apps: the file exists only in this tab
+        res = await askWithBytes();
+        if (!res && !stale() && it.kind === 'video') return goLive(); // a live stream, not a file
+        res ||= { error: 'the page already discarded this file' };
+      } else {
+        res = await ask();
+        // behind a login or a redirect on the page's own site: the page can still read it
+        if (res?.error && sameOrigin(it.url) && !/too large|timed out/.test(res.error) && !stale()) res = (await askWithBytes()) || res;
+      }
     } catch (e) { res = { error: String(e?.message || e) }; }
     if (stale()) return;
     if (res?.error && !it.retried && !/HTTP 4|too large|timed out|no answer|discarded/.test(res.error)) { // transient: try once more
@@ -251,10 +270,12 @@ function main() {
     const stale = () => stopped || it.gen !== gen;
     let res;
     try {
+      const ask = (data) => send({ type: 'deep', url: it.url, kind: it.kind, data });
+      res = await ask();
       // the analyzer keeps files only briefly, and can't open this tab's in-memory ones itself
-      const data = it.url.startsWith('blob:') ? await readInMemory(it).catch(() => null) : undefined;
-      if (stale()) return;
-      res = await send({ type: 'deep', url: it.url, kind: it.kind, data: data || undefined });
+      if (res?.error === 'bytes needed' && !stale()) {
+        res = await transfer(async () => { const data = await readInMemory(it).catch(() => null); return data && !stale() ? ask(data) : { error: 'the page already discarded this file' }; });
+      }
     } catch (e) { res = { error: String(e?.message || e) }; }
     if (stale()) return;
     it.deep = 'done';
@@ -281,7 +302,7 @@ function main() {
   // ---------- live Video Seal on playing videos ----------
   // Only for streams that can't be downloaded. Takes a short sample while the video plays and stops as
   // soon as the answer is clear: 8 frames when they agree, at most 20 when they don't.
-  const LIVE_MIN = 8, LIVE_MAX = 20;
+  const LIVE_MIN = 8, LIVE_MAX = 20, LIVE_ENOUGH = 4; // the last: enough to say anything at all about a clip that ended
   function liveSettled(live) {
     if (live.length >= LIVE_MAX) return true;
     if (live.length < LIVE_MIN) return false;
@@ -297,7 +318,7 @@ function main() {
     const g = cv.getContext('2d', { willReadFrequently: true });
     let busy = false;
     it.liveTimer = setInterval(async () => {
-      if (!busy && v.ended && it.live.length) return finish(it.live.length >= 3); // a short clip, seen to its end
+      if (!busy && (v.ended || v.error)) return finish(!v.error && it.live.length >= LIVE_ENOUGH); // a short clip, seen to its end
       if (busy || v.paused || v.ended || v.readyState < 2 || !it.visible || document.hidden) return;
       busy = true;
       try {
@@ -334,7 +355,7 @@ function main() {
   function baseVerdict(it) {
     const v = it.result?.verdict;
     const live = it.live;
-    if (live.length >= 4) {
+    if (live.length >= LIVE_ENOUGH) {
       const sorted = live.map((x) => x.meanAbs).sort((a, b) => a - b);
       const med = sorted[Math.floor(sorted.length / 2)];
       if (med > VS_THRESHOLD && (!v || v.tone === 'none')) return { tone: 'mark', title: 'Hidden watermark', sub: 'Meta Video Seal, seen while playing' };
@@ -347,8 +368,8 @@ function main() {
     }
     if (it.state === 'error') return { tone: 'none', title: "Couldn't check", sub: it.result?.error || '', failed: true };
     if (v?.tone === 'none' && it.result.c2paError) return { ...v, title: "Couldn't check", sub: "Its credentials couldn't be read", failed: true };
-    if (v?.tone === 'none' && it.deepError) return { ...v, sub: "Video Seal couldn't be checked", failed: true };
-    if (v?.tone === 'none' && it.deep !== 'done' && it.deep !== 'none') return { ...v, open: true };
+    if (v?.tone === 'none' && it.deepError) return { ...v, title: "Couldn't check fully", sub: "Video Seal didn't run", failed: true };
+    if (v?.tone === 'none' && it.deep !== 'done' && it.deep !== 'none') return { ...v, title: 'Still checking', sub: 'Nothing found so far', open: true };
     return v || { tone: 'none', title: 'No signals found', sub: '' };
   }
 
@@ -516,7 +537,7 @@ function main() {
     const hm = r.imwm?.heatmap;
     if (hm) uv.append(fibers(hm, it));
     else if (r.videoseal?.detected) uv.append(matrixSvg(r.videoseal.bits));
-    else if (r.c2pa) uv.append(sealSvg(r.c2pa, v));
+    else if (r.c2pa) uv.append(sealSvg(r.c2pa));
     else if (it.platform) uv.append(labelSeal(it.platform));
     else uv.append(h('div', 'none-msg', v.tone === 'pending' ? 'Checking…' : 'Nothing glows under the lamp'));
   }
@@ -584,7 +605,7 @@ function main() {
   }
 
   // Content Credentials: a signature seal with the signer's name around it.
-  function sealSvg(c, v) {
+  function sealSvg(c) {
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
     svg.classList.add('seal');
@@ -594,7 +615,8 @@ function main() {
     svg.innerHTML = `<defs><path id="${id}" d="M100,100 m-62,0 a62,62 0 1,1 124,0 a62,62 0 1,1 -124,0"/></defs>
       <circle cx="100" cy="100" r="76"/><circle cx="100" cy="100" r="50" style="animation-delay:.25s"/>
       <text><textPath href="#${id}" textLength="388">${esc(ring.repeat(ring.length < 40 ? 2 : 1))}</textPath></text>
-      <text class="center" x="100" y="96">${esc({ ai: c.aiGenerated ? 'AI-made' : 'AI-edited', broken: c.failures.some((x) => /Hash\.mismatch$/.test(x)) ? 'Altered' : 'Not valid', claude: 'Via Claude', signed: 'Signed' }[v.tone] || 'Signed')}</text>
+      <text class="center" x="100" y="96">${esc(c.validationState === 'Invalid' ? (c.failures.some((x) => /Hash\.mismatch$/.test(x)) ? 'Altered' : 'Not valid')
+        : c.aiGenerated ? 'AI-made' : c.aiEdited ? 'AI-edited' : c.claudeProvided ? 'Via Claude' : 'Signed')}</text>
       <text class="center" x="100" y="116" style="font:12px var(--sans);fill:var(--haze)">${esc(c.model || (c.aiGenerated ? 'AI-generated' : c.aiEdited ? 'Edited with AI' : ''))}</text>`;
     return svg;
   }

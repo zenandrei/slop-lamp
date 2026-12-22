@@ -28,7 +28,10 @@ const server = http.createServer((q, r) => {
   const p = path.join(media, q.url.split('?')[0]);
   if (q.url.startsWith('/slow')) return setTimeout(() => fs.createReadStream(path.join(media, 'ai.png')).pipe(r.writeHead(200)), 2500);
   if (q.url.startsWith('/login')) return logins++ ? r.writeHead(200, { 'content-type': 'text/html' }).end('<h1>Sign in</h1>') : fs.createReadStream(path.join(media, 'clean.jpg')).pipe(r.writeHead(200, { 'cache-control': 'no-store' }));
-  if (q.url === '/') return r.writeHead(200, { 'content-type': 'text/html' }).end(html);
+  // an image behind a session cookie and a redirect, as on many signed-in sites
+  if (q.url.startsWith('/private')) return r.writeHead(/sid=1/.test(q.headers.cookie || '') ? 302 : 401, { location: '/signed-in.png', 'cache-control': 'no-store' }).end();
+  if (q.url.startsWith('/signed-in')) return /sid=1/.test(q.headers.cookie || '') ? fs.createReadStream(path.join(media, 'ai.png')).pipe(r.writeHead(200, { 'cache-control': 'no-store' })) : r.writeHead(401).end();
+  if (q.url === '/') return r.setHeader('set-cookie', 'sid=1; Path=/'), r.writeHead(200, { 'content-type': 'text/html' }).end(html);
   if (!fs.existsSync(p)) return r.writeHead(404).end();
   r.writeHead(200, { 'content-length': fs.statSync(p).size }); fs.createReadStream(p).pipe(r);
 }).listen(0, '127.0.0.1');
@@ -70,6 +73,9 @@ await page.waitForTimeout(5000); m = await marks();
 check('removed image is forgotten', !m.lazy && !JSON.parse(await page.getAttribute('slop-lamp', 'data-items')).includes('lazy'), m.lazy);
 // a page that answers with something that isn't an image is not a clean result
 const list = () => sw.evaluate(async () => chrome.tabs.sendMessage((await chrome.tabs.query({ url: 'http://127.0.0.1/*' }))[0].id, { type: 'list' }, { frameId: 0 }));
+await page.evaluate(() => { document.getElementById('reuse').src = '/private.png'; });
+await page.waitForTimeout(3000); m = await marks();
+check('image behind a sign-in redirect is checked', m.reuse?.tone === 'ai', m.reuse);
 await page.evaluate(() => { document.getElementById('reuse').src = '/login.png'; });
 await page.waitForTimeout(4500); m = await marks();
 const l = await list();

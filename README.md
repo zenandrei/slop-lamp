@@ -20,8 +20,8 @@ Like the lamp shops use on banknotes, it reveals marks you can't normally see. A
 | 🩷 Made with AI, Labeled as AI | A valid AI credential, or the site itself labels the post |
 | 💛 Hidden watermark | A known AI watermark is in the pixels |
 | 💙 Signed, Has Content Credentials | Signed, with no claim that AI was used |
-| 🧡 AI credential, altered | The file changed after it was signed. Often just compression |
-| 💜 Passed through Claude | Claude handed over the file, and may or may not have made it |
+| 🧡 AI credential, altered or not valid | The file changed after it was signed, often just from compression, or the signature doesn't check out |
+| 💜 Passed through Claude | A credential says Claude handed over the file. Claude may or may not have made it |
 
 ## What it can't tell you
 

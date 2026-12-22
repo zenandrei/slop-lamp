@@ -128,12 +128,28 @@
 
   // 2. Posts loaded while scrolling: read copies of the site's API responses
   const interesting = (u) => /graphql|\/api\/v1\/|\/ajax\/|bulk-route-definitions/.test(String(u));
+  // Some responses stream for a long time: handle each finished line as it arrives, and give up on huge ones.
+  async function readCopy(res) {
+    if (!res.body) return;
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = '', total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > 12e6) { reader.cancel().catch(() => {}); return; }
+      const lines = (rest + value).split('\n');
+      rest = lines.pop();
+      lines.forEach(parseAll);
+    }
+    parseAll(rest);
+  }
   const origFetch = window.fetch;
   window.fetch = function (...args) {
     const p = origFetch.apply(this, args);
     try {
       const u = args[0] instanceof Request ? args[0].url : args[0];
-      if (interesting(u)) p.then((r) => r.clone().text().then(parseAll)).catch(() => {});
+      if (interesting(u)) p.then((r) => readCopy(r.clone())).catch(() => {});
     } catch { /* never break the page */ }
     return p;
   };

@@ -209,14 +209,26 @@ async function imageFast(src, page, pre) {
   return r;
 }
 
+// The first pass's input for the second one. If it's gone, the file is read again, and it may have changed:
+// then `again` replaces the first pass's findings, so one verdict never mixes two files.
+async function stashed(what, src, page, pre, firstPass) {
+  let e = stash.get(stashKey(page, src)), again = {};
+  if (!e?.[what]) {
+    if (src.startsWith('blob:') && !pre) throw new Error('bytes needed'); // only the page can read these
+    const { c2pa, c2paError, imwm, width, height } = await firstPass(src, page, pre);
+    again = { c2pa, c2paError, imwm, width, height };
+    e = stash.get(stashKey(page, src));
+  }
+  return { e, again };
+}
+
 async function imageDeep(src, page, pre) {
-  let e = stash.get(stashKey(page, src));
-  if (!e?.px256) { await imageFast(src, page, pre); e = stash.get(stashKey(page, src)); }
+  const { e, again } = await stashed('px256', src, page, pre, imageFast);
   if (!e?.px256) return { url: src, kind: 'image', deepPending: false };
   const tm = {};
   const videoseal = await timed(tm, 'videoseal', async () => vsSummary([await vsLogits(e.px256)], [0]));
   tm.backend = vsBackend;
-  return { url: src, kind: 'image', videoseal, timings: tm, deepPending: false };
+  return { url: src, kind: 'image', ...again, videoseal, timings: tm, deepPending: false };
 }
 
 function seek(video, t) {
@@ -260,8 +272,7 @@ async function videoFast(src, page, pre) {
 }
 
 async function videoDeep(src, page, pre) {
-  let e = stash.get(stashKey(page, src));
-  if (!e?.blob) { await videoFast(src, page, pre); e = stash.get(stashKey(page, src)); }
+  const { e, again } = await stashed('blob', src, page, pre, videoFast);
   const tm = {}, t0 = performance.now();
   const out = await withVideo(e.blob, async (video) => {
     const d = video.duration, w = video.videoWidth, h = video.videoHeight;
@@ -285,7 +296,7 @@ async function videoDeep(src, page, pre) {
   });
   tm.frames = Math.round(performance.now() - t0);
   tm.backend = vsBackend;
-  return { url: src, kind: 'video', ...out, timings: tm, deepPending: false };
+  return { url: src, kind: 'video', ...again, ...out, timings: tm, deepPending: false };
 }
 
 // Steady-state micro-benchmark, used by tests/bench.mjs.
